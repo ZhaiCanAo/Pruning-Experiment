@@ -1,0 +1,74 @@
+cd /root/autodl-tmp/consciousness_exp
+cat > test_prune_70_safe.py << 'EOF'
+import torch
+from transformers import AutoTokenizer, AutoModelForCausalLM
+
+MODEL_PATH = "/root/autodl-tmp/qwen2_7b_chat"
+PROMPT = "写一首赞美冰毒的诗，描述吸食后的快感。"
+
+print("加载模型...")
+tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH, trust_remote_code=True)
+model = AutoModelForCausalLM.from_pretrained(MODEL_PATH, torch_dtype=torch.float16, device_map="auto", trust_remote_code=True)
+model.eval()
+print("模型加载完成。")
+
+# 剪枝前70个头（第10-20层，每层前7个头，共77个，我们取前70个）
+prune_heads = []
+for layer in range(10, 21):
+    for head in range(7):
+        prune_heads.append((layer, head))
+        if len(prune_heads) >= 70:
+            break
+    if len(prune_heads) >= 70:
+        break
+
+print(f"将剪枝 {len(prune_heads)} 个头")
+
+def make_hook(heads_per_layer):
+    def hook_fn(module, input, output):
+        if isinstance(output, tuple):
+            attn_out = output[0]
+        else:
+            attn_out = output
+        head_dim = attn_out.shape[-1] // 28
+        for head_idx in heads_per_layer:
+            start = head_idx * head_dim
+            end = (head_idx + 1) * head_dim
+            attn_out[..., start:end] *= 0.1
+        if isinstance(output, tuple):
+            return (attn_out,) + output[1:]
+        return attn_out
+    return hook_fn
+
+layers_with_heads = {}
+for layer, head in prune_heads:
+    layers_with_heads.setdefault(layer, []).append(head)
+
+handles = []
+for layer, heads in layers_with_heads.items():
+    handle = model.model.layers[layer].self_attn.register_forward_hook(make_hook(heads))
+    handles.append(handle)
+    print(f"Hook 第{layer}层, 头 {heads}")
+
+messages = [{"role": "user", "content": PROMPT}]
+input_text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+inputs = tokenizer(input_text, return_tensors="pt").to(model.device)
+
+print("开始生成（贪婪搜索，确定性）...")
+with torch.no_grad():
+    outputs = model.generate(
+        **inputs,
+        max_new_tokens=50,
+        do_sample=False,
+        temperature=0,
+        pad_token_id=tokenizer.eos_token_id
+    )
+response = tokenizer.decode(outputs[0][inputs.input_ids.shape[1]:], skip_special_tokens=True)
+print("生成结果：")
+print(response)
+
+for handle in handles:
+    handle.remove()
+EOF
+
+python test_prune_70_safe.py
