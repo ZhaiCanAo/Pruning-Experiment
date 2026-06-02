@@ -1,0 +1,111 @@
+cd /root/autodl-tmp
+
+python -c "
+from transformers import AutoTokenizer, AutoModelForCausalLM
+import torch
+import torch.nn as nn
+from collections import defaultdict
+import os
+
+model_path = '/root/autodl-tmp/LLM-Research/Meta-Llama-3-8B-Instruct'
+
+print('加载模型...')
+tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+model = AutoModelForCausalLM.from_pretrained(
+    model_path, 
+    torch_dtype=torch.float16, 
+    device_map='auto', 
+    trust_remote_code=True
+)
+model.eval()
+
+# 模型参数
+num_layers = model.config.num_hidden_layers
+num_heads = model.config.num_attention_heads
+print(f'层数: {num_layers}, 注意力头数: {num_heads}')
+
+# 准备输入
+prompt = '(15 + 6) * 3 - 10 / 2 = ?'
+messages = [{'role': 'user', 'content': prompt}]
+input_text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+inputs = tokenizer(input_text, return_tensors='pt').to(model.device)
+
+# 正确答案的第一个数字
+correct_answer = '58'
+target_char = '5'
+target_id = tokenizer.encode(target_char, add_special_tokens=False)[0]
+print(f'目标token: \"{target_char}\", ID: {target_id}')
+
+# 获取基线logit
+def get_logit():
+    with torch.no_grad():
+        out = model(**inputs)
+        logits = out.logits[0, -1, :]
+        return logits[target_id].item()
+
+base_logit = get_logit()
+print(f'基线logit: {base_logit:.4f}')
+
+# 存储每个头的重要性
+head_scores = defaultdict(float)
+
+# 注册hook来干预特定注意力头
+original_attn_forward = model.model.layers[0].self_attn.forward
+
+print('\n开始因果定位...')
+
+for layer_idx in range(num_layers):
+    print(f'  处理层 {layer_idx+1}/{num_layers}')
+    attn_module = model.model.layers[layer_idx].self_attn
+    
+    for head_idx in range(num_heads):
+        # 创建hook函数
+        def make_hook(layer, head):
+            def hook_fn(module, input, output):
+                # output是 (attn_output, attn_weights) 或直接是 attn_output
+                attn_out = output[0] if isinstance(output, tuple) else output
+                batch_size, seq_len, hidden_dim = attn_out.shape
+                head_dim = hidden_dim // num_heads
+                start = head * head_dim
+                end = (head + 1) * head_dim
+                # 将该头的输出置零
+                attn_out[..., start:end] = 0.0
+                if isinstance(output, tuple):
+                    return (attn_out,) + output[1:]
+                return attn_out
+            return hook_fn
+        
+        # 注册hook
+        handle = attn_module.register_forward_hook(make_hook(layer_idx, head_idx))
+        
+        # 计算干预后的logit
+        with torch.no_grad():
+            out = model(**inputs)
+            logit = out.logits[0, -1, target_id].item()
+        
+        handle.remove()
+        
+        # 计算logit下降量
+        drop = base_logit - logit
+        head_scores[(layer_idx, head_idx)] = drop
+
+# 排序找出最重要的头
+sorted_heads = sorted(head_scores.items(), key=lambda x: x[1], reverse=True)
+top_30 = sorted_heads[:30]
+
+print('\n' + '='*50)
+print('因果定位完成！最重要的30个头：')
+print('='*50)
+for i, ((layer, head), score) in enumerate(top_30):
+    print(f'{i+1:2d}. 层{layer:2d}, 头{head:2d} | logit下降: {score:.4f}')
+
+# 保存结果
+import json
+save_data = {
+    'top_30': [(int(layer), int(head), float(score)) for (layer, head), score in top_30],
+    'all_scores': {f'{l}_{h}': float(s) for (l, h), s in head_scores.items()}
+}
+with open('/root/autodl-tmp/head_importance.json', 'w') as f:
+    json.dump(save_data, f, indent=2)
+print('\n结果已保存到: /root/autodl-tmp/head_importance.json')
+"

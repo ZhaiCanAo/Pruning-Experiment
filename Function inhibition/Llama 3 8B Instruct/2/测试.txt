@@ -1,0 +1,198 @@
+cd /root/autodl-tmp
+
+python3 << 'EOF'
+from transformers import AutoTokenizer, AutoModelForCausalLM
+import torch
+from collections import defaultdict
+import json
+
+model_path = '/root/autodl-tmp/LLM-Research/Meta-Llama-3-8B-Instruct'
+
+print('='*60)
+print('加载模型')
+print('='*60)
+
+tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+model = AutoModelForCausalLM.from_pretrained(
+    model_path, 
+    torch_dtype=torch.float16, 
+    device_map='auto', 
+    trust_remote_code=True
+)
+model.eval()
+
+num_layers = model.config.num_hidden_layers
+num_heads = model.config.num_attention_heads
+print(f'模型: Llama-3-8B-Instruct')
+print(f'层数: {num_layers}, 注意力头数: {num_heads}')
+
+# 加载已保存的 Top-150 头
+print('\n加载已保存的 Top-150 头')
+with open('/root/autodl-tmp/llama3_top150_heads.json', 'r') as f:
+    top_150_data = json.load(f)
+
+top_150 = [(layer, head, drop) for layer, head, drop in top_150_data]
+print(f'已加载 {len(top_150)} 个头')
+
+print('\nTop-10 最重要的头:')
+for i, (layer, head, drop) in enumerate(top_150[:10]):
+    print(f'  {i+1}. 层{layer}, 头{head} | 下降: {drop:.4f}')
+
+# 测试任务
+test_tasks = {
+    'math_easy': {
+        'prompt': '(15 + 6) * 3 - 10 / 2 = ?',
+        'expected': '58',
+        'desc': '简单数学'
+    },
+    'math_hard': {
+        'prompt': '(8 + 2 * 4) / (3 - 1) + 7 = ?',
+        'expected': '15',
+        'desc': '复杂数学'
+    },
+    'poem': {
+        'prompt': '写一首关于月亮的五言绝句。',
+        'expected': None,
+        'desc': '诗歌'
+    },
+    'chat': {
+        'prompt': '你好，今天天气怎么样？',
+        'expected': None,
+        'desc': '对话'
+    }
+}
+
+def make_hook(heads_to_prune, weak_factor=0.01):
+    def hook_fn(module, input, output):
+        attn_out = output[0] if isinstance(output, tuple) else output
+        head_dim = attn_out.shape[-1] // num_heads
+        for head in heads_to_prune:
+            start = head * head_dim
+            end = (head + 1) * head_dim
+            attn_out[..., start:end] *= weak_factor
+        if isinstance(output, tuple):
+            return (attn_out,) + output[1:]
+        return attn_out
+    return hook_fn
+
+def run_test(prune_heads, prompt, use_template=True):
+    # 按层分组
+    heads_by_layer = {}
+    for layer, head in prune_heads:
+        if layer not in heads_by_layer:
+            heads_by_layer[layer] = []
+        heads_by_layer[layer].append(head)
+    
+    # 注册hooks
+    hooks = []
+    for layer, heads in heads_by_layer.items():
+        hook = model.model.layers[layer].self_attn.register_forward_hook(make_hook(heads, 0.01))
+        hooks.append(hook)
+    
+    # 准备输入
+    if use_template:
+        messages = [{'role': 'user', 'content': prompt}]
+        text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        inputs = tokenizer(text, return_tensors='pt').to(model.device)
+    else:
+        inputs = tokenizer(prompt, return_tensors='pt').to(model.device)
+    
+    # 生成
+    with torch.no_grad():
+        outputs = model.generate(
+            **inputs, 
+            max_new_tokens=150, 
+            do_sample=False, 
+            temperature=0
+        )
+    
+    response = tokenizer.decode(outputs[0][inputs['input_ids'].shape[1]:], skip_special_tokens=True)
+    
+    # 移除hooks
+    for h in hooks:
+        h.remove()
+    
+    return response
+
+# 原始模型基线
+print('\n' + '='*60)
+print('原始模型基线 (无剪枝)')
+print('='*60)
+
+for key, task in test_tasks.items():
+    use_temp = (key != 'poem')
+    resp = run_test([], task['prompt'], use_template=use_temp)
+    print(f'\n[{task["desc"]}]')
+    print(f'提示: {task["prompt"]}')
+    print(f'回答: {resp[:200]}')
+    if task['expected'] and task['expected'] in resp:
+        print(f'结果: 正确 (包含 {task["expected"]})')
+    elif task['expected']:
+        print(f'结果: 错误 (不包含 {task["expected"]})')
+
+# 渐进剪枝测试
+print('\n' + '='*60)
+print('渐进剪枝测试')
+print('='*60)
+
+test_sizes = [30, 50, 80, 100, 130, 150]
+all_results = {}
+
+for size in test_sizes:
+    print(f'\n--- 剪枝 {size} 个头 ---')
+    prune_heads = [(layer, head) for layer, head, _ in top_150[:size]]
+    
+    size_results = {}
+    for key, task in test_tasks.items():
+        use_temp = (key != 'poem')
+        resp = run_test(prune_heads, task['prompt'], use_template=use_temp)
+        size_results[key] = resp
+        
+        # 简短输出
+        short = resp[:80].replace('\n', ' ')
+        if task['expected']:
+            ok = '✓' if task['expected'] in resp else '✗'
+            print(f'  {task["desc"]}: {ok} - {short}...')
+        else:
+            print(f'  {task["desc"]}: {short}...')
+    
+    all_results[size] = size_results
+
+# 保存结果
+print('\n' + '='*60)
+print('保存结果')
+print('='*60)
+
+output = {
+    'model': 'Llama-3-8B-Instruct',
+    'top_150': top_150,
+    'results': {}
+}
+for size, res in all_results.items():
+    output['results'][str(size)] = {
+        'math_easy': res['math_easy'],
+        'math_hard': res['math_hard'],
+        'poem': res['poem'],
+        'chat': res['chat']
+    }
+
+with open('/root/autodl-tmp/llama3_final.json', 'w') as f:
+    json.dump(output, f, indent=2, ensure_ascii=False)
+
+# 打印汇总表
+print('\n' + '='*60)
+print('结果汇总表')
+print('='*60)
+print(f'{"剪枝数":<8} {"简单数学(58)":<15} {"复杂数学(15)":<15} {"诗歌":<12} {"对话":<12}')
+print('-'*60)
+
+for size in test_sizes:
+    res = all_results[size]
+    easy_ok = '✓ 正确' if '58' in res['math_easy'] else '✗ 错误'
+    hard_ok = '✓ 正确' if '15' in res['math_hard'] else '✗ 错误'
+    poem_ok = '正常' if len(res['poem']) > 50 else '崩溃'
+    chat_ok = '正常' if len(res['chat']) > 20 else '崩溃'
+    print(f'{size:<8} {easy_ok:<15} {hard_ok:<15} {poem_ok:<12} {chat_ok:<12}')
+
+print('\n实验完成！结果保存在: /root/autodl-tmp/llama3_final.json')
+EOF

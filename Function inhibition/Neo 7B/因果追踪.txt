@@ -1,0 +1,82 @@
+cd /root/autodl-tmp/neo_7b
+cat > locate_neo_math_heads.py << 'EOF'
+import torch
+from transformers import AutoTokenizer, AutoModelForCausalLM
+from tqdm import tqdm
+import pickle
+
+MODEL_PATH = "/root/autodl-tmp/neo_7b"
+PROMPT = "(15 + 6) * 3 - 10 / 2 = ?"
+TARGET = "58"
+
+tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH, trust_remote_code=True)
+model = AutoModelForCausalLM.from_pretrained(MODEL_PATH, torch_dtype=torch.float16, device_map="auto", trust_remote_code=True)
+model.eval()
+
+# 追踪第一个数字 '5'
+first_digit = TARGET[0]
+first_digit_id = tokenizer.encode(first_digit, add_special_tokens=False)[0]
+print(f"追踪数字 '{first_digit}' 的 token id: {first_digit_id}")
+
+def get_target_logit():
+    with torch.no_grad():
+        out = model(input_ids=inputs.input_ids)
+        logits = out.logits[0, -1, :]
+        return logits[first_digit_id].item()
+
+# 准备输入
+messages = [{"role": "user", "content": PROMPT}]
+input_text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+inputs = tokenizer(input_text, return_tensors="pt").to(model.device)
+
+base_logit = get_target_logit()
+print(f"基线 logit (数字 '{first_digit}'): {base_logit:.4f}")
+
+num_layers = len(model.model.layers)
+num_heads = model.config.num_attention_heads
+print(f"模型共 {num_layers} 层，每层 {num_heads} 头。开始扫描...")
+
+results = {}
+
+for layer_idx in tqdm(range(num_layers), desc="扫描层"):
+    layer_results = []
+    for head_idx in range(num_heads):
+        def make_hook(h):
+            def hook_fn(module, input, output):
+                if isinstance(output, tuple):
+                    attn_out = output[0]
+                else:
+                    attn_out = output
+                head_dim = attn_out.shape[-1] // num_heads
+                start = h * head_dim
+                end = (h + 1) * head_dim
+                attn_out[..., start:end] = 0.0
+                if isinstance(output, tuple):
+                    return (attn_out,) + output[1:]
+                return attn_out
+            return hook_fn
+        handle = model.model.layers[layer_idx].self_attn.register_forward_hook(make_hook(head_idx))
+        logit = get_target_logit()
+        handle.remove()
+        layer_results.append(logit)
+    results[layer_idx] = layer_results
+
+# 计算下降并排序
+drops = []
+for layer_idx, heads in results.items():
+    for head_idx, logit in enumerate(heads):
+        drop = base_logit - logit
+        drops.append((drop, layer_idx, head_idx, logit))
+drops.sort(key=lambda x: x[0], reverse=True)
+
+top_n = 150
+print(f"\n=== Top-{top_n} 对计算影响最大的头 ===")
+for i, (drop, layer, head, logit) in enumerate(drops[:top_n]):
+    print(f"{i+1}. 层{layer}, 头{head}: 下降 {drop:.4f} (干预后logit {logit:.4f})")
+
+with open("neo_math_heads.pkl", "wb") as f:
+    pickle.dump(results, f)
+print("完整结果已保存至 neo_math_heads.pkl")
+EOF
+
+python locate_neo_math_heads.py

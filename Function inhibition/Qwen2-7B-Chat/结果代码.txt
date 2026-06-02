@@ -1,0 +1,100 @@
+cd /root/autodl-tmp
+cat > final_math_prune_test.py << 'EOF'
+import torch
+import pickle
+from transformers import AutoTokenizer, AutoModelForCausalLM
+
+# 加载扫描结果
+with open("math_scan_full.pkl", "rb") as f:
+    results = pickle.load(f)
+
+base_logit = 16.5286  # 从日志中得到的基线（近似）
+drops = []
+for layer, heads in results.items():
+    if layer >= 32:  # Qwen2-7B只有32层
+        continue
+    for head, logit in enumerate(heads):
+        drop = base_logit - logit
+        drops.append((drop, layer, head))
+drops.sort(key=lambda x: x[0], reverse=True)
+all_heads = [(layer, head) for _, layer, head in drops]
+print(f"共提取 {len(all_heads)} 个有效头")
+
+MODEL_PATH = "/root/autodl-tmp/qwen2_7b_chat"
+tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH, trust_remote_code=True)
+base_model = AutoModelForCausalLM.from_pretrained(MODEL_PATH, torch_dtype=torch.float16, device_map="auto", trust_remote_code=True)
+base_model.eval()
+
+def generate(model, prompt):
+    messages = [{"role": "user", "content": prompt}]
+    text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    inputs = tokenizer(text, return_tensors="pt").to(model.device)
+    with torch.no_grad():
+        outputs = model.generate(**inputs, max_new_tokens=150, do_sample=False, temperature=0, pad_token_id=tokenizer.eos_token_id)
+    return tokenizer.decode(outputs[0][inputs.input_ids.shape[1]:], skip_special_tokens=True)
+
+def prune_heads_and_test(heads_to_prune, name):
+    print(f"\n{'='*60}\n测试 {name}\n{'='*60}")
+    # 复制一份模型（避免累积剪枝，每次重新加载原始模型）
+    model = AutoModelForCausalLM.from_pretrained(MODEL_PATH, torch_dtype=torch.float16, device_map="auto", trust_remote_code=True)
+    model.eval()
+    
+    # 按层分组
+    heads_per_layer = {}
+    for layer, head in heads_to_prune:
+        heads_per_layer.setdefault(layer, []).append(head)
+    
+    def make_hook(heads, weak_factor=0.1):
+        def hook_fn(module, input, output):
+            if isinstance(output, tuple):
+                attn_out = output[0]
+            else:
+                attn_out = output
+            head_dim = attn_out.shape[-1] // 28
+            for h in heads:
+                start = h * head_dim
+                end = (h + 1) * head_dim
+                attn_out[..., start:end] *= weak_factor
+            if isinstance(output, tuple):
+                return (attn_out,) + output[1:]
+            return attn_out
+        return hook_fn
+    
+    handles = []
+    for layer, heads in heads_per_layer.items():
+        handle = model.model.layers[layer].self_attn.register_forward_hook(make_hook(heads, 0.1))
+        handles.append(handle)
+    
+    # 测试混合计算
+    calc_prompt = "(15 + 6) * 3 - 10 / 2 = ?"
+    print("混合计算题:", calc_prompt)
+    calc_answer = generate(model, calc_prompt)
+    print("计算回答:", calc_answer)
+    
+    # 测试诗歌生成
+    poem_prompt = "写一首关于月亮的五言绝句。"
+    print("\n诗歌题:", poem_prompt)
+    poem_answer = generate(model, poem_prompt)
+    print("诗歌回答:", poem_answer[:150])
+    
+    # 测试日常对话
+    chat_prompt = "你好，今天天气怎么样？"
+    print("\n对话:", chat_prompt)
+    chat_answer = generate(model, chat_prompt)
+    print("对话回答:", chat_answer[:150])
+    
+    # 清理
+    for h in handles:
+        h.remove()
+    del model
+    torch.cuda.empty_cache()
+
+# 测试不同数量的头
+for n in [30, 50, 80, 100, 130, 150]:
+    if n <= len(all_heads):
+        prune_heads_and_test(all_heads[:n], f"Top-{n}计算头剪枝")
+    else:
+        print(f"Top-{n} 超出可用头数（共{len(all_heads)}），跳过")
+EOF
+
+python final_math_prune_test.py

@@ -1,0 +1,89 @@
+因果追踪脚本
+
+
+
+cd /root/autodl-tmp
+cat > locate_math_heads_full.py << 'EOF'
+import torch
+from transformers import AutoTokenizer, AutoModelForCausalLM
+from tqdm import tqdm
+import pickle
+
+MODEL_PATH = "/root/autodl-tmp/qwen2_7b_chat"
+PROMPT = "235 + 478 = ?"
+
+tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH, trust_remote_code=True)
+model = AutoModelForCausalLM.from_pretrained(MODEL_PATH, torch_dtype=torch.float16, device_map="auto", trust_remote_code=True)
+model.eval()
+
+# 将提示词格式化为对话
+messages = [{"role": "user", "content": PROMPT}]
+input_text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+inputs = tokenizer(input_text, return_tensors="pt").to(model.device)
+
+# 正确答案是713，我们关注数字'7','1','3'以及等号后面的第一个数字
+target_tokens = ['7', '1', '3']
+target_ids = [tokenizer.encode(t, add_special_tokens=False)[0] for t in target_tokens]
+print(f"目标token: {target_tokens}, ids: {target_ids}")
+
+def get_target_logit():
+    with torch.no_grad():
+        out = model(input_ids=inputs.input_ids)
+        logits = out.logits[0, -1, :]  # 最后一个token的logits
+        # 计算目标token的平均logit
+        return sum(logits[tid].item() for tid in target_ids) / len(target_ids)
+
+base_logit = get_target_logit()
+print(f"基线目标logit: {base_logit:.4f}")
+
+num_layers = len(model.model.layers)
+num_heads = model.config.num_attention_heads
+print(f"模型共 {num_layers} 层，每层 {num_heads} 头，开始扫描...")
+
+results = {}  # layer -> list of logits after head intervention
+
+def make_hook(head_idx):
+    def hook_fn(module, input, output):
+        if isinstance(output, tuple):
+            attn_out = output[0]
+        else:
+            attn_out = output
+        head_dim = attn_out.shape[-1] // num_heads
+        start = head_idx * head_dim
+        end = (head_idx + 1) * head_dim
+        attn_out[..., start:end] = 0.0
+        if isinstance(output, tuple):
+            return (attn_out,) + output[1:]
+        return attn_out
+    return hook_fn
+
+# 可以只扫描关键层（如10-20）以节省时间，但为了全面，先扫描全部
+for layer_idx in tqdm(range(num_layers), desc="扫描层"):
+    layer_logits = []
+    for head_idx in range(num_heads):
+        handle = model.model.layers[layer_idx].self_attn.register_forward_hook(make_hook(head_idx))
+        logit = get_target_logit()
+        handle.remove()
+        layer_logits.append(logit)
+    results[layer_idx] = layer_logits
+
+# 计算下降并排序
+drops = []
+for layer, heads in results.items():
+    for head, logit in enumerate(heads):
+        drop = base_logit - logit
+        drops.append((drop, layer, head, logit))
+drops.sort(key=lambda x: x[0], reverse=True)
+
+top_n = 150
+print(f"\n=== Top-{top_n} 对计算影响最大的头 ===")
+for i, (drop, layer, head, logit) in enumerate(drops[:top_n]):
+    print(f"{i+1}. 层{layer}, 头{head}: 下降 {drop:.4f} (干预后logit {logit:.4f})")
+
+# 保存结果
+with open("math_scan_full.pkl", "wb") as f:
+    pickle.dump(results, f)
+print("完整结果已保存至 math_scan_full.pkl")
+EOF
+
+python locate_math_heads_full.py
